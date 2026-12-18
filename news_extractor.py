@@ -1,7 +1,6 @@
 import datetime
 import json
 from random import random
-from matplotlib.pylab import f
 from openai import OpenAI
 import requests
 from requests.compat import urlencode
@@ -17,6 +16,8 @@ import time
 import re
 
 import os
+import subprocess
+from pathlib import Path
 from dotenv import load_dotenv
 from logger import info, debug, error, warning
 from logger import info, debug, error, warning
@@ -56,17 +57,12 @@ class NewsExtractor:
         chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
         chrome_options.add_experimental_option("useAutomationExtension", False)
         
-        try:
-            # 使用webdriver-manager自动检测Chrome版本并下载匹配的chromedriver
-            info("使用webdriver-manager自动管理chromedriver版本", "selenium")
-            service = Service(ChromeDriverManager().install())
-            driver = webdriver.Chrome(service=service, options=chrome_options)
-        except Exception as e:
-            error(f"WebDriver初始化失败: {e}，尝试使用本地chromedriver兜底", "selenium")
-            base_dir = os.path.dirname(os.path.abspath(__file__))
-            driver_path = os.path.join(base_dir, "chromedriver.exe")
-            service = Service(driver_path)
-            driver = webdriver.Chrome(service=service, options=chrome_options)
+        # 解析可用的chromedriver：优先复用缓存中能实际执行且主版本匹配的driver
+        # Smart App Control会拦截新下载、尚未积累云信誉的chromedriver（[WinError 4551]）
+        driver_path = self._resolve_chromedriver()
+        info(f"使用ChromeDriver: {driver_path}", "selenium")
+        service = Service(driver_path)
+        driver = webdriver.Chrome(service=service, options=chrome_options)
         
         # 进一步反检测
         driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
@@ -77,10 +73,94 @@ class NewsExtractor:
         driver.implicitly_wait(10)
         return driver
 
+    def _probe_driver(self, driver_path, expected_major):
+        """执行 chromedriver --version，验证 driver 是否可执行且主版本匹配
+
+        Smart App Control 会拦截新下载、尚未积累云信誉的 chromedriver，
+        此时启动进程会抛出 [WinError 4551] 应用程序控制策略已阻止此文件。
+        """
+        if not os.path.exists(driver_path):
+            return False
+        try:
+            result = subprocess.run(
+                [driver_path, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                creationflags=0x08000000,  # CREATE_NO_WINDOW，避免弹出控制台窗口
+            )
+            match = re.search(r"ChromeDriver\s+(\d+)\.", result.stdout or "")
+            if result.returncode != 0 or not match:
+                warning(f"ChromeDriver 无法正常执行: {driver_path}", "selenium")
+                return False
+            major = int(match.group(1))
+            if expected_major and major != expected_major:
+                warning(f"ChromeDriver 版本不匹配，跳过: {driver_path} (主版本 {major} != Chrome {expected_major})", "selenium")
+                return False
+            return True
+        except OSError as e:
+            warning(f"ChromeDriver 被系统策略拦截，无法执行: {driver_path} ({e})", "selenium")
+            return False
+        except Exception as e:
+            warning(f"ChromeDriver 检测失败: {driver_path} ({e})", "selenium")
+            return False
+
+    @staticmethod
+    def _iter_cached_chromedrivers():
+        """按版本从新到旧枚举 webdriver-manager 缓存中的 chromedriver.exe"""
+        cache_root = Path.home() / ".wdm" / "drivers" / "chromedriver"
+
+        def version_key(exe):
+            try:
+                return tuple(int(part) for part in exe.parent.parent.name.split("."))
+            except ValueError:
+                return ()
+
+        try:
+            return sorted(cache_root.rglob("chromedriver.exe"), key=version_key, reverse=True)
+        except OSError:
+            return []
+
+    def _resolve_chromedriver(self):
+        """选择可用的 chromedriver
+
+        直接使用 ChromeDriverManager().install() 返回的最新版，在启用 Smart App Control
+        的机器上会因新下载的 driver 尚未积累云信誉而被拦截（[WinError 4551]），
+        因此优先在缓存中挑选主版本匹配且能实际执行的 driver。
+        """
+        chrome_major = self._get_chrome_major_version()
+
+        for exe in self._iter_cached_chromedrivers():
+            if self._probe_driver(str(exe), chrome_major):
+                info(f"复用缓存中的 ChromeDriver: {exe}", "selenium")
+                return str(exe)
+
+        # 缓存中没有可用版本时，让 webdriver-manager 下载最新版并验证
+        try:
+            downloaded = ChromeDriverManager().install()
+            if self._probe_driver(downloaded, chrome_major):
+                info(f"使用 webdriver-manager 下载的 ChromeDriver: {downloaded}", "selenium")
+                return downloaded
+        except Exception as e:
+            warning(f"webdriver-manager 获取 ChromeDriver 失败: {e}", "selenium")
+
+        # 最后尝试项目目录下的本地 driver
+        local_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chromedriver.exe")
+        if self._probe_driver(local_path, chrome_major):
+            info(f"使用项目目录下的本地 ChromeDriver: {local_path}", "selenium")
+            return local_path
+
+        raise RuntimeError(
+            "没有找到可用的 ChromeDriver：缓存和项目目录中的 driver 均无法执行或与 Chrome "
+            f"{chrome_major} 主版本不匹配。若日志提示“应用程序控制策略已阻止此文件”，"
+            "说明 Windows Smart App Control 拦截了 chromedriver，可在“Windows 安全中心 → "
+            "应用和浏览器控制 → 智能应用控制”中关闭后重试，或将与 Chrome 主版本一致的 "
+            "chromedriver.exe 手动放入项目目录。"
+        )
+
     def _get_chrome_major_version(self):
         """自动检测本机Chrome浏览器主版本号"""
         try:
-            import subprocess
             # Windows: 从注册表获取Chrome版本
             import winreg
             for path in [
@@ -131,6 +211,9 @@ class NewsExtractor:
             return driver
         except Exception as e:
             error(f"ictdedu.cn专用WebDriver初始化失败: {e}", "selenium")
+            if "4551" in str(e) or "应用程序控制策略" in str(e):
+                error("undetected_chromedriver 需要修改 driver 二进制文件，修改后的文件会被 Smart App Control "
+                      "拦截，导致该来源无法抓取；其他来源不受影响。如需抓取该来源，请先关闭 Smart App Control。", "selenium")
             return None
 
     def _ensure_ictdedu_driver(self):
