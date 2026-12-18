@@ -97,6 +97,9 @@ def process_link(extractor, db, link_cache, link, source_name):
         title=news_data["title"]
         if "中学" in title or "小学" in title or "幼" in title or "县" in title:
             return
+        if title.strip().endswith(("公告", "公示", "通知")):
+            print(f"标题以公告/公示/通知结尾，跳过: {title}")
+            return
     # 0. 检查标题是否已存在（在生成摘要前检查，避免不必要的API调用）
     if db.is_title_exists(news_data["title"]):
         print(f"标题已存在，跳过: {news_data['title']}")
